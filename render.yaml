@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: engmur-tts
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: TTS_CACHE_MAX_MB
+        value: "20"
+      - key: TTS_MAX_CONCURRENT
+        value: "4"
+      - key: TTS_RATE_LIMIT_PER_MIN
+        value: "90"
