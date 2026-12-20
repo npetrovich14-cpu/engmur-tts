@@ -47,15 +47,57 @@ MAX_CONCURRENT = max(1, int(os.getenv("TTS_MAX_CONCURRENT", "4")))
 RATE_LIMIT_PER_MIN = max(20, int(os.getenv("TTS_RATE_LIMIT_PER_MIN", "90")))
 EDGE_TIMEOUT_SEC = float(os.getenv("EDGE_TIMEOUT_SEC", "6.0"))
 
-# 6 top-rated voices: 1 female + 2 male per accent (US & UK).
-# Each voice uses studio-grade Edge Neural primary + local Piper ONNX neural fallback.
+# 4 downloadable Piper voices (2 US + 2 UK) for exact 1:1 online preview before phone download,
+# plus legacy v6.14 Edge Neural voice IDs kept for backwards compatibility.
 VOICES: Dict[str, Dict[str, str]] = {
+    "us_lessac": {
+        "id": "us_lessac",
+        "name": "Lessac",
+        "accent": "US",
+        "gender": "female",
+        "style": "Чистый американский (скачивается ~21 МБ)",
+        "primary": "piper",
+        "edge": "en-US-AvaNeural",
+        "piper": "en_US-lessac-medium",
+    },
+    "us_ryan": {
+        "id": "us_ryan",
+        "name": "Ryan",
+        "accent": "US",
+        "gender": "male",
+        "style": "Уверенный мужской US (скачивается ~21 МБ)",
+        "primary": "piper",
+        "edge": "en-US-AndrewNeural",
+        "piper": "en_US-ryan-medium",
+    },
+    "uk_alba": {
+        "id": "uk_alba",
+        "name": "Alba",
+        "accent": "UK",
+        "gender": "female",
+        "style": "Мягкий британский (скачивается ~21 МБ)",
+        "primary": "piper",
+        "edge": "en-GB-SoniaNeural",
+        "piper": "en_GB-alba-medium",
+    },
+    "uk_alan": {
+        "id": "uk_alan",
+        "name": "Alan",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Классический британский (скачивается ~21 МБ)",
+        "primary": "piper",
+        "edge": "en-GB-RyanNeural",
+        "piper": "en_GB-alan-medium",
+    },
+    # Legacy v6.14 IDs kept so older installed APKs keep working cleanly
     "us_ava": {
         "id": "us_ava",
         "name": "Ava",
         "accent": "US",
         "gender": "female",
-        "style": "Тёплый, живой (топ-1 US)",
+        "style": "Тёплый, живой",
+        "primary": "edge",
         "edge": "en-US-AvaNeural",
         "piper": "en_US-lessac-medium",
     },
@@ -65,6 +107,7 @@ VOICES: Dict[str, Dict[str, str]] = {
         "accent": "US",
         "gender": "male",
         "style": "Уверенный, разговорный",
+        "primary": "edge",
         "edge": "en-US-AndrewNeural",
         "piper": "en_US-ryan-medium",
     },
@@ -74,6 +117,7 @@ VOICES: Dict[str, Dict[str, str]] = {
         "accent": "US",
         "gender": "male",
         "style": "Спокойный, дикторский",
+        "primary": "edge",
         "edge": "en-US-BrianNeural",
         "piper": "en_US-ryan-medium",
     },
@@ -82,7 +126,8 @@ VOICES: Dict[str, Dict[str, str]] = {
         "name": "Sonia",
         "accent": "UK",
         "gender": "female",
-        "style": "Чистый британский (топ-1 UK)",
+        "style": "Чистый британский",
+        "primary": "edge",
         "edge": "en-GB-SoniaNeural",
         "piper": "en_GB-alba-medium",
     },
@@ -92,6 +137,7 @@ VOICES: Dict[str, Dict[str, str]] = {
         "accent": "UK",
         "gender": "male",
         "style": "Современный британский",
+        "primary": "edge",
         "edge": "en-GB-RyanNeural",
         "piper": "en_GB-alan-medium",
     },
@@ -101,6 +147,7 @@ VOICES: Dict[str, Dict[str, str]] = {
         "accent": "UK",
         "gender": "male",
         "style": "Мягкий классический",
+        "primary": "edge",
         "edge": "en-GB-ThomasNeural",
         "piper": "en_GB-alan-medium",
     },
@@ -337,11 +384,7 @@ async def synthesize(payload: TtsRequest, request: Request) -> Response:
             audio = b""
             media_type = "audio/mpeg"
             engine = "edge"
-            try:
-                audio = await _synthesize_edge(text, voice_cfg["edge"], speed)
-                _stats["edgeOk"] += 1
-            except Exception:
-                _stats["edgeFail"] += 1
+            if voice_cfg.get("primary") == "piper":
                 async with _piper_lock:
                     loop = asyncio.get_running_loop()
                     try:
@@ -354,8 +397,30 @@ async def synthesize(payload: TtsRequest, request: Request) -> Response:
                         )
                         engine = "piper"
                         _stats["piperOk"] += 1
-                    except Exception as exc:
-                        raise HTTPException(status_code=503, detail=f"TTS unavailable: {exc}") from exc
+                    except Exception:
+                        audio = await _synthesize_edge(text, voice_cfg["edge"], speed)
+                        engine = "edge"
+                        _stats["edgeOk"] += 1
+            else:
+                try:
+                    audio = await _synthesize_edge(text, voice_cfg["edge"], speed)
+                    _stats["edgeOk"] += 1
+                except Exception:
+                    _stats["edgeFail"] += 1
+                    async with _piper_lock:
+                        loop = asyncio.get_running_loop()
+                        try:
+                            audio, media_type = await loop.run_in_executor(
+                                None,
+                                _synthesize_piper_sync,
+                                text,
+                                voice_cfg["piper"],
+                                speed,
+                            )
+                            engine = "piper"
+                            _stats["piperOk"] += 1
+                        except Exception as exc:
+                            raise HTTPException(status_code=503, detail=f"TTS unavailable: {exc}") from exc
             _cache_put(cache_key, audio, media_type, engine)
 
     return Response(
