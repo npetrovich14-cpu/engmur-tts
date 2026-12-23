@@ -10,6 +10,7 @@ import wave
 from typing import Dict, List, Optional, Tuple
 
 import edge_tts
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
@@ -39,8 +40,11 @@ except ImportError:
 
 PIPER_MODEL_DIR = os.getenv("PIPER_MODEL_DIR", "/app/piper_models")
 MAX_TEXT_CHARS = 360
-MIN_SPEED = 0.65
-MAX_SPEED = 1.40
+MIN_SPEED = 0.50
+MAX_SPEED = 1.30
+MAX_AI_PROXY_BYTES = 6 * 1024 * 1024
+AI_PROXY_RATE_LIMIT_PER_MIN = max(30, int(os.getenv("AI_PROXY_RATE_LIMIT_PER_MIN", "120")))
+GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 CACHE_MAX_BYTES = max(4, int(os.getenv("TTS_CACHE_MAX_MB", "20"))) * 1024 * 1024
 CACHE_MAX_ITEMS = 700
 MAX_CONCURRENT = max(1, int(os.getenv("TTS_MAX_CONCURRENT", "4")))
@@ -193,7 +197,7 @@ def _sanitize_text(raw: str) -> str:
 
 def _format_edge_rate(speed: float) -> str:
     pct = int(round((speed - 1.0) * 100))
-    pct = max(-35, min(40, pct))
+    pct = max(-50, min(30, pct))
     return f"+{pct}%" if pct >= 0 else f"{pct}%"
 
 
@@ -325,12 +329,105 @@ async def health() -> Dict[str, object]:
     return {
         "ok": True,
         "engine": "edge-neural+piper-fallback",
+        "aiProxy": True,
         "voices": len(VOICES),
         "cacheItems": len(_cache),
         "cacheMb": round(_cache_bytes / (1024 * 1024), 2),
         "uptimeSec": int(time.time() - _started_at),
         "stats": _stats,
     }
+
+
+_ai_proxy_buckets: Dict[str, deque] = {}
+
+
+def _check_ai_proxy_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    bucket = _ai_proxy_buckets.get(client_ip)
+    if bucket is None:
+        if len(_ai_proxy_buckets) > 2000:
+            stale = [ip for ip, q in _ai_proxy_buckets.items() if not q or (now - q[-1]) > 65.0]
+            for ip in stale:
+                _ai_proxy_buckets.pop(ip, None)
+        bucket = deque()
+        _ai_proxy_buckets[client_ip] = bucket
+    cutoff = now - 60.0
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+    if len(bucket) >= AI_PROXY_RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="AI proxy rate limit exceeded.")
+    bucket.append(now)
+
+
+@app.post("/api/ai-proxy")
+async def ai_proxy(request: Request) -> Response:
+    """
+    Zero-logging HTTPS relay for Groq & Gemini API requests so users in Russia
+    can use their keys without VPN. Strict target allowlist (no open proxy).
+    """
+    if request.headers.get("x-engmur-client", "").strip() != "android-1":
+        raise HTTPException(status_code=400, detail="Invalid client")
+
+    _check_ai_proxy_rate_limit(_client_ip(request))
+
+    target = request.headers.get("x-engmur-target", "").strip().lower()
+    out_headers: Dict[str, str] = {}
+    if target == "groq_chat":
+        upstream_url = "https://api.groq.com/openai/v1/chat/completions"
+        auth = request.headers.get("authorization", "").strip()
+        if not auth:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
+        out_headers["Authorization"] = auth
+    elif target == "groq_audio":
+        upstream_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        auth = request.headers.get("authorization", "").strip()
+        if not auth:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
+        out_headers["Authorization"] = auth
+    elif target == "gemini_generate":
+        model = request.headers.get("x-engmur-model", "").strip()
+        if not GEMINI_MODEL_RE.match(model):
+            raise HTTPException(status_code=400, detail="Invalid model name")
+        upstream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        gkey = request.headers.get("x-goog-api-key", "").strip()
+        if not gkey:
+            raise HTTPException(status_code=401, detail="Missing API key header")
+        out_headers["x-goog-api-key"] = gkey
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported proxy target")
+
+    ct = request.headers.get("content-type", "").strip()
+    if ct:
+        out_headers["Content-Type"] = ct
+
+    body = await request.body()
+    if not body or len(body) > MAX_AI_PROXY_BYTES:
+        raise HTTPException(status_code=413, detail="Invalid payload size")
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=12.0), follow_redirects=False) as client:
+            upstream = await client.post(upstream_url, content=body, headers=out_headers)
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Upstream AI timeout")
+    except Exception:
+        raise HTTPException(status_code=502, detail="Upstream AI unreachable")
+
+    pass_headers: Dict[str, str] = {"Cache-Control": "no-store", "X-Engmur-Proxy": "render"}
+    for h_name in (
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "retry-after",
+    ):
+        val = upstream.headers.get(h_name)
+        if val:
+            pass_headers[h_name] = val
+
+    media_type = upstream.headers.get("content-type", "application/json")
+    return Response(content=upstream.content, status_code=upstream.status_code, media_type=media_type, headers=pass_headers)
 
 
 @app.get("/voices")
